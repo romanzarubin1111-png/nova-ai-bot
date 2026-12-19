@@ -1,228 +1,256 @@
-
 import 'dotenv/config';
+
 import express from 'express';
 import { Telegraf, Markup } from 'telegraf';
 import { GoogleGenAI } from '@google/genai';
 import pg from 'pg';
 
+// ==========================================
+// NOVA AI 3.0
+// ==========================================
+
 const { Pool } = pg;
 
-const app = express();
 const PORT = process.env.PORT || 3000;
 
-if (!process.env.BOT_TOKEN) {
-  throw new Error('BOT_TOKEN не найден');
-}
+const MODEL =
+  process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 
-if (!process.env.DATABASE_URL) {
-  throw new Error('DATABASE_URL не найден');
+const OWNER_ID = String(
+  process.env.OWNER_ID || '6549685637'
+);
+
+const ADMIN_ID = String(
+  process.env.ADMIN_ID || ''
+);
+
+const ADMIN_USERNAME = 'n0va_edits_zx';
+
+if (!process.env.BOT_TOKEN) {
+  throw new Error('BOT_TOKEN не указан!');
 }
 
 if (!process.env.GEMINI_API_KEY) {
-  throw new Error('GEMINI_API_KEY не найден');
+  throw new Error('GEMINI_API_KEY не указан!');
+}
+
+if (!process.env.DATABASE_URL) {
+  throw new Error('DATABASE_URL не указан!');
 }
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
 
-const gemini = new GoogleGenAI({
+const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY
 });
 
-const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
-
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  max: 5,
-  connectionTimeoutMillis: 10000,
-  idleTimeoutMillis: 30000,
-  ssl: process.env.DATABASE_SSL === 'true'
-    ? { rejectUnauthorized: false }
-    : undefined
+  connectionString: process.env.DATABASE_URL
 });
 
-// ACCESS RIGHTS
+const app = express();
 
-function isOwner(ctx) {
-  const ownerId = process.env.OWNER_ID;
+app.use(express.json());
 
-  return Boolean(ownerId) &&
-    String(ctx.from?.id) === String(ownerId);
-}
-
-function isAdmin(ctx) {
-  const adminId = process.env.ADMIN_ID;
-
-  return isOwner(ctx) ||
-    (Boolean(adminId) &&
-      String(ctx.from?.id) === String(adminId));
-}
-
+// ==========================================
 // DATABASE
+// ==========================================
 
 async function initDatabase() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS chat_messages (
       id BIGSERIAL PRIMARY KEY,
       user_id TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN ('user', 'model')),
+      role TEXT NOT NULL
+        CHECK (role IN ('user', 'model')),
       content TEXT NOT NULL,
       created_at TIMESTAMPTZ DEFAULT NOW()
-    )
+    );
   `);
 
   await pool.query(`
-    CREATE INDEX IF NOT EXISTS chat_messages_user_id_idx
-    ON chat_messages(user_id, id)
+    CREATE INDEX IF NOT EXISTS
+    chat_messages_user_id_idx
+    ON chat_messages (user_id, id);
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS user_profiles (
+      user_id TEXT PRIMARY KEY,
+      username TEXT,
+      first_name TEXT,
+      last_name TEXT,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
   `);
 
   console.log('PostgreSQL подключён!');
 }
 
+async function saveProfile(user) {
+  if (!user) return;
+
+  await pool.query(
+    `INSERT INTO user_profiles
+      (user_id, username, first_name, last_name)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (user_id)
+     DO UPDATE SET
+       username = EXCLUDED.username,
+       first_name = EXCLUDED.first_name,
+       last_name = EXCLUDED.last_name,
+       updated_at = NOW()`,
+    [
+      String(user.id),
+      user.username || null,
+      user.first_name || null,
+      user.last_name || null
+    ]
+  );
+}
+
+async function saveMessage(userId, role, content) {
+  await pool.query(
+    `INSERT INTO chat_messages
+      (user_id, role, content)
+     VALUES ($1, $2, $3)`,
+    [String(userId), role, content]
+  );
+}
+
+async function getHistory(userId, limit = 12) {
+  const result = await pool.query(
+    `SELECT role, content
+     FROM chat_messages
+     WHERE user_id = $1
+     ORDER BY id DESC
+     LIMIT $2`,
+    [String(userId), limit]
+  );
+
+  return result.rows.reverse();
+}
+
+// ==========================================
+// ROLES
+// ==========================================
+
+function isOwner(ctx) {
+  return String(ctx.from?.id) === OWNER_ID;
+}
+
+function isAdmin(ctx) {
+  const username = ctx.from?.username?.toLowerCase();
+
+  return (
+    isOwner(ctx) ||
+    String(ctx.from?.id) === ADMIN_ID ||
+    username === ADMIN_USERNAME
+  );
+}
+
+// ==========================================
 // MENUS
+// ==========================================
 
-const mainMenu = Markup.keyboard([
-  ['🤖 Начать общение'],
-  ['👤 Мой профиль', '📚 История'],
-  ['ℹ️ О NOVA AI', '⚙️ Настройки']
-]).resize();
+function mainMenu() {
+  return Markup.keyboard([
+    ['🤖 Начать общение'],
+    ['👤 Мой профиль', '📚 История'],
+    ['ℹ️ О NOVA AI', '⚙️ Настройки']
+  ]).resize();
+}
 
-function adminMenu(ctx) {
+function adminMenu(owner) {
   const buttons = [
-    [Markup.button.callback('📊 Состояние системы', 'admin:status')],
-    [Markup.button.callback('👤 Информация об администраторе', 'admin:info')]
+    [
+      Markup.button.callback(
+        '📊 Статус системы',
+        'admin:status'
+      )
+    ],
+    [
+      Markup.button.callback(
+        'ℹ️ Информация',
+        'admin:info'
+      )
+    ]
   ];
 
-  if (isOwner(ctx)) {
+  if (owner) {
     buttons.push([
-      Markup.button.callback('💬 Просмотр чатов', 'admin:chats')
+      Markup.button.callback(
+        '💬 Просмотр чатов',
+        'admin:chats'
+      )
     ]);
   }
 
-  buttons.push(
-    [Markup.button.callback('🔄 Обновить панель', 'admin:refresh')],
-    [Markup.button.callback('✖️ Закрыть', 'admin:close')]
-  );
+  buttons.push([
+    Markup.button.callback(
+      '🔄 Обновить',
+      'admin:refresh'
+    ),
+    Markup.button.callback(
+      '❌ Закрыть',
+      'admin:close'
+    )
+  ]);
 
   return Markup.inlineKeyboard(buttons);
 }
 
-function adminPanel(ctx) {
-  const role = isOwner(ctx) ? 'Владелец' : 'Администратор';
-
-  return `◼️ NOVA AI
-
-       ADMIN PANEL
-
-Добро пожаловать!
-
-Твоя роль: ${role}
-
-Система: Активна
-Версия: 2.4.0
-Режим: Gemini AI + PostgreSQL
-
-Модель: ${MODEL}
-
-Выбери действие ниже.`;
-}
-
-// LONG MESSAGES
-
-async function sendLongMessage(ctx, text) {
-  const maxLength = 4000;
-
-  for (let i = 0; i < text.length; i += maxLength) {
-    await ctx.reply(text.slice(i, i + maxLength));
-  }
-}
-
-// MY ID
-
-bot.command('myid', async (ctx) => {
-  await ctx.reply(`Твой Telegram ID: ${ctx.from.id}`);
-});
-
+// ==========================================
 // START
+// ==========================================
 
 bot.start(async (ctx) => {
-  await ctx.reply(
-    `◼️ NOVA AI
-
-Привет, ${ctx.from.first_name}!
-
-Твой персональный AI-помощник.
-Я работаю на Gemini AI.
-
-История диалогов сохраняется в базе данных. Владелец бота может просматривать переписки через закрытую панель администратора.`,
-    mainMenu
-  );
-});
-
-// CHAT BUTTON
-
-bot.hears('🤖 Начать общение', async (ctx) => {
-  await ctx.reply('Напиши мне любой вопрос!');
-});
-
-// PROFILE
-
-bot.hears('👤 Мой профиль', async (ctx) => {
   try {
-    const result = await pool.query(
-      'SELECT COUNT(*) FROM chat_messages WHERE user_id = $1',
-      [String(ctx.from.id)]
-    );
+    await saveProfile(ctx.from);
 
     await ctx.reply(
-      `◼️ ТВОЙ ПРОФИЛЬ
-
-Имя: ${ctx.from.first_name}
-ID: ${ctx.from.id}
-Username: @${ctx.from.username || 'не указан'}
-
-Сообщений в истории: ${result.rows[0].count}
-Статус: Пользователь`
+      `👋 Привет, ${ctx.from.first_name}!\n\n` +
+      `Я — NOVA AI, твой искусственный интеллект.\n\n` +
+      `🤖 Можешь задавать мне вопросы.\n` +
+      `📚 Я сохраняю историю переписки.\n` +
+      `⚙️ Используй меню для управления.\n\n` +
+      `🔒 Важно: владелец бота может просматривать историю чатов.`,
+      mainMenu()
     );
   } catch (error) {
-    console.error('Profile error:', error);
-    await ctx.reply('Не удалось загрузить профиль.');
+    console.error('/start:', error);
+    await ctx.reply('❌ Ошибка запуска. Попробуй позже.');
   }
 });
 
-// USER HISTORY
+// ==========================================
+// MY ID
+// ==========================================
 
-bot.hears('📚 История', async (ctx) => {
+bot.command('myid', async (ctx) => {
   try {
-    const result = await pool.query(
-      `SELECT role, content, created_at
-       FROM chat_messages
-       WHERE user_id = $1
-       ORDER BY id DESC
-       LIMIT 10`,
-      [String(ctx.from.id)]
+    const user = ctx.from;
+
+    const username = user.username
+      ? '@' + user.username
+      : 'Не указан';
+
+    await ctx.reply(
+      `👤 ИНФОРМАЦИЯ О ПОЛЬЗОВАТЕЛЕ\n\n` +
+      `🆔 Telegram ID: ${user.id}\n` +
+      `📛 Username: ${username}\n` +
+      `👤 Имя: ${user.first_name || 'Не указано'}\n` +
+      `📋 Фамилия: ${user.last_name || 'Не указана'}`
     );
-
-    if (result.rows.length === 0) {
-      return ctx.reply('📚 История пока пуста.');
-    }
-
-    const messages = result.rows.reverse();
-
-    let output = '📚 ПОСЛЕДНИЕ СООБЩЕНИЯ\n\n';
-
-    for (const item of messages) {
-      const role = item.role === 'user' ? 'Ты' : 'NOVA AI';
-      output += `${role}: ${item.content}\n\n`;
-    }
-
-    await sendLongMessage(ctx, output);
   } catch (error) {
-    console.error('History error:', error);
-    await ctx.reply('Не удалось загрузить историю.');
+    console.error('/myid:', error);
+    await ctx.reply('❌ Не удалось получить информацию.');
   }
 });
 
+// ==========================================
 // CLEAR HISTORY
+// ==========================================
 
 bot.command('clear', async (ctx) => {
   try {
@@ -231,52 +259,89 @@ bot.command('clear', async (ctx) => {
       [String(ctx.from.id)]
     );
 
-    await ctx.reply('История диалога полностью очищена.');
+    await ctx.reply(
+      '🗑 История твоей переписки очищена!'
+    );
   } catch (error) {
-    console.error('Clear error:', error);
-    await ctx.reply('Не удалось очистить историю.');
+    console.error('/clear:', error);
+    await ctx.reply('❌ Не удалось очистить историю.');
   }
 });
 
-// ABOUT
+// ==========================================
+// HISTORY
+// ==========================================
 
-bot.hears('ℹ️ О NOVA AI', async (ctx) => {
-  await ctx.reply(
-    `◼️ NOVA AI
+bot.command('history', async (ctx) => {
+  try {
+    const history = await getHistory(ctx.from.id, 10);
 
-Версия: 2.4.0
-Модель: ${MODEL}
-Режим: Gemini AI
-База данных: PostgreSQL
+    if (!history.length) {
+      return ctx.reply('📚 История пока пуста.');
+    }
 
-История сохраняется. Владелец может просматривать переписки через закрытую админ-панель.`
-  );
+    let text = '📚 ПОСЛЕДНИЕ СООБЩЕНИЯ\n\n';
+
+    for (const message of history) {
+      const role =
+        message.role === 'user' ? '👤 Ты' : '🤖 NOVA AI';
+
+      const content = message.content.slice(0, 500);
+
+      text += `${role}:\n${content}\n\n`;
+    }
+
+    await ctx.reply(text.slice(0, 4000));
+  } catch (error) {
+    console.error('/history:', error);
+    await ctx.reply('❌ Ошибка загрузки истории.');
+  }
 });
 
-// SETTINGS
-
-bot.hears('⚙️ Настройки', async (ctx) => {
-  await ctx.reply(
-    '⚙️ НАСТРОЙКИ\n\n' +
-    '/clear — очистить историю диалога.\n' +
-    '/myid — узнать свой Telegram ID.'
-  );
-});
-
+// ==========================================
 // ADMIN PANEL
+// ==========================================
 
 bot.command('admin', async (ctx) => {
   if (!isAdmin(ctx)) {
     return ctx.reply('⛔ Доступ запрещён.');
   }
 
+  const owner = isOwner(ctx);
+
   await ctx.reply(
-    adminPanel(ctx),
-    adminMenu(ctx)
+    `🛡 NOVA AI — АДМИН-ПАНЕЛЬ\n\n` +
+    `👤 Пользователь: ${ctx.from.first_name}\n` +
+    `🎖 Моя роль: ${owner ? 'Владелец' : 'Администратор'}\n\n` +
+    `${owner
+      ? 'Полный доступ к панели и просмотру чатов.'
+      : 'Доступ к административной информации.'}`,
+    adminMenu(owner)
   );
 });
 
+// ==========================================
 // ADMIN STATUS
+// ==========================================
+
+async function showStatus(ctx) {
+  const result = await pool.query(
+    'SELECT COUNT(*) AS count FROM chat_messages'
+  );
+
+  const users = await pool.query(
+    'SELECT COUNT(*) AS count FROM user_profiles'
+  );
+
+  await ctx.reply(
+    `📊 СТАТУС NOVA AI\n\n` +
+    `🟢 Бот: работает\n` +
+    `🗄 База данных: подключена\n` +
+    `🤖 Модель: ${MODEL}\n` +
+    `👥 Пользователей: ${users.rows[0].count}\n` +
+    `💬 Сообщений: ${result.rows[0].count}`
+  );
+}
 
 bot.action('admin:status', async (ctx) => {
   if (!isAdmin(ctx)) {
@@ -288,26 +353,16 @@ bot.action('admin:status', async (ctx) => {
   await ctx.answerCbQuery();
 
   try {
-    await pool.query('SELECT 1');
-
-    await ctx.editMessageText(
-      `◼️ СОСТОЯНИЕ NOVA AI
-
-HTTP-сервер: Работает
-Telegram Bot: Работает
-Gemini: Подключён
-PostgreSQL: Подключён
-Модель: ${MODEL}
-Версия: 2.4.0`,
-      adminMenu(ctx)
-    );
+    await showStatus(ctx);
   } catch (error) {
-    console.error('Admin status error:', error);
-    await ctx.reply('Ошибка проверки базы данных.');
+    console.error('Admin status:', error);
+    await ctx.reply('❌ Не удалось получить статус.');
   }
 });
 
+// ==========================================
 // ADMIN INFO
+// ==========================================
 
 bot.action('admin:info', async (ctx) => {
   if (!isAdmin(ctx)) {
@@ -318,127 +373,24 @@ bot.action('admin:info', async (ctx) => {
 
   await ctx.answerCbQuery();
 
-  await ctx.editMessageText(
-    `◼️ ИНФОРМАЦИЯ
-
-Имя: ${ctx.from.first_name}
-Username: @${ctx.from.username || 'не указан'}
-Telegram ID: ${ctx.from.id}
-
-Права: ${isOwner(ctx) ? 'Владелец' : 'Администратор'}`,
-    adminMenu(ctx)
+  await ctx.reply(
+    `ℹ️ ИНФОРМАЦИЯ О NOVA AI\n\n` +
+    `Версия: 3.0.0\n` +
+    `Разработчик: NOVA\n` +
+    `AI: Google Gemini\n` +
+    `База данных: PostgreSQL\n` +
+    `Платформа: Render\n\n` +
+    `🛡 Доступ к просмотру чатов есть только у владельца.`
   );
 });
 
-// ADMIN REFRESH
-
-bot.action('admin:refresh', async (ctx) => {
-  if (!isAdmin(ctx)) {
-    return ctx.answerCbQuery('Доступ запрещён', {
-      show_alert: true
-    });
-  }
-
-  await ctx.answerCbQuery('Панель обновлена');
-
-  await ctx.editMessageText(
-    adminPanel(ctx),
-    adminMenu(ctx)
-  );
-});
-
-// ADMIN CLOSE
-
-bot.action('admin:close', async (ctx) => {
-  if (!isAdmin(ctx)) {
-    return ctx.answerCbQuery('Доступ запрещён', {
-      show_alert: true
-    });
-  }
-
-  await ctx.answerCbQuery('Панель закрыта');
-  await ctx.deleteMessage();
-});
-
-// ADMIN CHAT LIST
-
-async function showAdminChats(ctx, page = 0) {
-  const pageSize = 8;
-  const offset = page * pageSize;
-
-  const countResult = await pool.query(`
-    SELECT COUNT(DISTINCT user_id) AS total
-    FROM chat_messages
-  `);
-
-  const total = Number(countResult.rows[0].total);
-
-  const result = await pool.query(
-    `SELECT
-       user_id,
-       COUNT(*) AS message_count,
-       MAX(created_at) AS last_message
-     FROM chat_messages
-     GROUP BY user_id
-     ORDER BY MAX(created_at) DESC
-     LIMIT $1 OFFSET $2`,
-    [pageSize, offset]
-  );
-
-  if (total === 0) {
-    return ctx.editMessageText(
-      '💬 Пока никто не общался с NOVA AI.',
-      Markup.inlineKeyboard([
-        [Markup.button.callback('⬅️ Назад', 'admin:back')]
-      ])
-    );
-  }
-
-  const buttons = result.rows.map((user) => [
-    Markup.button.callback(
-      `👤 ID ${user.user_id} · ${user.message_count} сообщ.`,
-      `admin:user:${user.user_id}`
-    )
-  ]);
-
-  const navigation = [];
-
-  if (page > 0) {
-    navigation.push(
-      Markup.button.callback('⬅️', `admin:users:${page - 1}`)
-    );
-  }
-
-  if (offset + pageSize < total) {
-    navigation.push(
-      Markup.button.callback('➡️', `admin:users:${page + 1}`)
-    );
-  }
-
-  if (navigation.length > 0) {
-    buttons.push(navigation);
-  }
-
-  buttons.push([
-    Markup.button.callback('⬅️ В админ-панель', 'admin:back')
-  ]);
-
-  await ctx.editMessageText(
-    `◼️ ПРОСМОТР ЧАТОВ
-
-Всего пользователей: ${total}
-Страница: ${page + 1}
-
-Выбери пользователя:`,
-    Markup.inlineKeyboard(buttons)
-  );
-}
-
-// OWNER ONLY: OPEN CHATS
+// ==========================================
+// OWNER: VIEW CHATS
+// ==========================================
 
 bot.action('admin:chats', async (ctx) => {
   if (!isOwner(ctx)) {
-    return ctx.answerCbQuery('Только владелец может просматривать чаты.', {
+    return ctx.answerCbQuery('Только владелец!', {
       show_alert: true
     });
   }
@@ -446,38 +398,61 @@ bot.action('admin:chats', async (ctx) => {
   await ctx.answerCbQuery();
 
   try {
-    await showAdminChats(ctx, 0);
-  } catch (error) {
-    console.error('Admin chats error:', error);
-    await ctx.reply('Не удалось загрузить список чатов.');
-  }
-});
+    const result = await pool.query(`
+      SELECT
+        p.user_id,
+        p.username,
+        p.first_name,
+        p.last_name,
+        COUNT(m.id) AS messages
+      FROM user_profiles p
+      LEFT JOIN chat_messages m
+        ON m.user_id = p.user_id
+      GROUP BY
+        p.user_id,
+        p.username,
+        p.first_name,
+        p.last_name
+      ORDER BY MAX(p.updated_at) DESC
+      LIMIT 20
+    `);
 
-// OWNER ONLY: PAGINATION
+    if (!result.rows.length) {
+      return ctx.reply('💬 Пока нет пользователей.');
+    }
 
-bot.action(/^admin:users:(\d+)$/, async (ctx) => {
-  if (!isOwner(ctx)) {
-    return ctx.answerCbQuery('Доступ запрещён', {
-      show_alert: true
+    const buttons = result.rows.map((user) => {
+      const name =
+        user.username
+          ? '@' + user.username
+          : user.first_name || user.user_id;
+
+      return [
+        Markup.button.callback(
+          `👤 ${name} (${user.messages})`,
+          `admin:user:${user.user_id}`
+        )
+      ];
     });
-  }
 
-  await ctx.answerCbQuery();
-
-  try {
-    const page = Math.max(0, Number(ctx.match[1]));
-    await showAdminChats(ctx, page);
+    await ctx.reply(
+      '💬 ПОЛЬЗОВАТЕЛИ NOVA AI\n\n' +
+      'Выбери пользователя, чтобы посмотреть его переписку:',
+      Markup.inlineKeyboard(buttons)
+    );
   } catch (error) {
-    console.error('Admin pagination error:', error);
-    await ctx.reply('Не удалось загрузить страницу.');
+    console.error('Admin chats:', error);
+    await ctx.reply('❌ Ошибка загрузки пользователей.');
   }
 });
 
-// OWNER ONLY: OPEN USER CHAT
+// ==========================================
+// OWNER: OPEN USER CHAT
+// ==========================================
 
 bot.action(/^admin:user:(\d+)$/, async (ctx) => {
   if (!isOwner(ctx)) {
-    return ctx.answerCbQuery('Доступ запрещён', {
+    return ctx.answerCbQuery('Только владелец!', {
       show_alert: true
     });
   }
@@ -487,7 +462,13 @@ bot.action(/^admin:user:(\d+)$/, async (ctx) => {
   try {
     const userId = ctx.match[1];
 
-    const result = await pool.query(
+    const profile = await pool.query(
+      `SELECT * FROM user_profiles
+       WHERE user_id = $1`,
+      [userId]
+    );
+
+    const history = await pool.query(
       `SELECT role, content, created_at
        FROM chat_messages
        WHERE user_id = $1
@@ -496,184 +477,255 @@ bot.action(/^admin:user:(\d+)$/, async (ctx) => {
       [userId]
     );
 
-    if (result.rows.length === 0) {
-      return ctx.editMessageText(
-        'Переписка не найдена.',
-        Markup.inlineKeyboard([
-          [Markup.button.callback('⬅️ К списку чатов', 'admin:chats')]
-        ])
-      );
+    const user = profile.rows[0];
+
+    let text =
+      `💬 ПЕРЕПИСКА ПОЛЬЗОВАТЕЛЯ\n\n` +
+      `🆔 ID: ${userId}\n`;
+
+    if (user) {
+      text += `📛 Username: ${
+        user.username ? '@' + user.username : 'Не указан'
+      }\n`;
+
+      text += `👤 Имя: ${
+        user.first_name || 'Не указано'
+      }\n`;
     }
 
-    const messages = result.rows.reverse();
+    text += '\n━━━━━━━━━━━━━━\n\n';
 
-    let output = `◼️ ПЕРЕПИСКА
+    if (!history.rows.length) {
+      text += 'История сообщений пуста.';
+    } else {
+      for (const message of history.rows.reverse()) {
+        const role =
+          message.role === 'user'
+            ? '👤 Пользователь'
+            : '🤖 NOVA AI';
 
-Telegram ID: ${userId}
-
-Последние сообщения:
-
-`;
-
-    for (const item of messages) {
-      const role = item.role === 'user' ? 'ПОЛЬЗОВАТЕЛЬ' : 'NOVA AI';
-      const date = new Date(item.created_at).toLocaleString('ru-RU');
-      const content = String(item.content).slice(0, 350);
-
-      output += `${role} (${date}):\n${content}\n\n`;
+        text += `${role}:\n${message.content}\n\n`;
+      }
     }
 
-    if (output.length > 3900) {
-      output = output.slice(0, 3800) + '\n\n[Текст сокращён]';
-    }
-
-    await ctx.editMessageText(
-      output,
-      Markup.inlineKeyboard([
-        [Markup.button.callback('⬅️ К списку чатов', 'admin:chats')],
-        [Markup.button.callback('⬅️ В админ-панель', 'admin:back')]
-      ])
-    );
+    await ctx.reply(text.slice(0, 4000));
   } catch (error) {
-    console.error('Admin user chat error:', error);
-    await ctx.reply('Не удалось открыть переписку.');
+    console.error('Open user chat:', error);
+    await ctx.reply('❌ Не удалось открыть переписку.');
   }
 });
 
-// BACK TO ADMIN PANEL
+// ==========================================
+// ADMIN REFRESH / CLOSE
+// ==========================================
 
-bot.action('admin:back', async (ctx) => {
+bot.action('admin:refresh', async (ctx) => {
   if (!isAdmin(ctx)) {
     return ctx.answerCbQuery('Доступ запрещён', {
       show_alert: true
     });
   }
 
-  await ctx.answerCbQuery();
+  await ctx.answerCbQuery('Обновлено!');
 
-  await ctx.editMessageText(
-    adminPanel(ctx),
-    adminMenu(ctx)
+  try {
+    await showStatus(ctx);
+  } catch (error) {
+    console.error('Refresh:', error);
+  }
+});
+
+bot.action('admin:close', async (ctx) => {
+  if (!isAdmin(ctx)) {
+    return ctx.answerCbQuery('Доступ запрещён', {
+      show_alert: true
+    });
+  }
+
+  await ctx.answerCbQuery('Панель закрыта');
+
+  try {
+    await ctx.deleteMessage();
+  } catch (error) {
+    console.error('Close panel:', error);
+  }
+});
+
+// ==========================================
+// PROFILE
+// ==========================================
+
+bot.hears('👤 Мой профиль', async (ctx) => {
+  await saveProfile(ctx.from);
+
+  await ctx.reply(
+    `👤 МОЙ ПРОФИЛЬ\n\n` +
+    `🆔 ID: ${ctx.from.id}\n` +
+    `📛 Username: ${
+      ctx.from.username
+        ? '@' + ctx.from.username
+        : 'Не указан'
+    }\n` +
+    `👤 Имя: ${ctx.from.first_name || 'Не указано'}`
   );
 });
 
+// ==========================================
+// HISTORY BUTTON
+// ==========================================
+
+bot.hears('📚 История', async (ctx) => {
+  const history = await getHistory(ctx.from.id, 10);
+
+  if (!history.length) {
+    return ctx.reply('📚 История пока пуста.');
+  }
+
+  let text = '📚 ТВОЯ ИСТОРИЯ\n\n';
+
+  for (const message of history) {
+    const role =
+      message.role === 'user' ? '👤 Ты' : '🤖 NOVA AI';
+
+    text += `${role}:\n${message.content}\n\n`;
+  }
+
+  await ctx.reply(text.slice(0, 4000));
+});
+
+// ==========================================
+// ABOUT
+// ==========================================
+
+bot.hears('ℹ️ О NOVA AI', async (ctx) => {
+  await ctx.reply(
+    `🤖 NOVA AI\n\n` +
+    `Умный Telegram-бот на базе Google Gemini.\n\n` +
+    `Возможности:\n` +
+    `• Ответы на вопросы\n` +
+    `• Помощь с текстами\n` +
+    `• Объяснение сложных тем\n` +
+    `• История переписки\n` +
+    `• Персональный профиль`
+  );
+});
+
+// ==========================================
+// SETTINGS
+// ==========================================
+
+bot.hears('⚙️ Настройки', async (ctx) => {
+  await ctx.reply(
+    `⚙️ НАСТРОЙКИ\n\n` +
+    `🗑 Очистить историю: /clear\n` +
+    `🆔 Мой ID: /myid\n` +
+    `📚 История: /history`
+  );
+});
+
+// ==========================================
+// START CHAT
+// ==========================================
+
+bot.hears('🤖 Начать общение', async (ctx) => {
+  await ctx.reply(
+    '🤖 Напиши мне свой вопрос, и я постараюсь помочь!'
+  );
+});
+
+// ==========================================
 // GEMINI CHAT
+// ==========================================
 
 bot.on('text', async (ctx) => {
-  const message = ctx.message.text.trim();
+  const text = ctx.message.text;
 
-  if (message.startsWith('/')) return;
-  if (!message) return;
+  if (text.startsWith('/')) return;
 
-  if (message.length > 2000) {
-    return ctx.reply(
-      'Сообщение слишком длинное. Максимум — 2000 символов.'
-    );
+  if (
+    [
+      '🤖 Начать общение',
+      '👤 Мой профиль',
+      '📚 История',
+      'ℹ️ О NOVA AI',
+      '⚙️ Настройки'
+    ].includes(text)
+  ) {
+    return;
   }
 
   try {
+    await saveProfile(ctx.from);
+
     await ctx.sendChatAction('typing');
 
-    const result = await pool.query(
-      `SELECT role, content
-       FROM chat_messages
-       WHERE user_id = $1
-       ORDER BY id DESC
-       LIMIT 12`,
-      [String(ctx.from.id)]
-    );
+    await saveMessage(ctx.from.id, 'user', text);
 
-    const history = result.rows.reverse().map((item) => ({
-      role: item.role,
-      parts: [{ text: item.content }]
+    const history = await getHistory(ctx.from.id, 12);
+
+    const contents = history.map((message) => ({
+      role: message.role,
+      parts: [{ text: message.content }]
     }));
 
-    const response = await gemini.models.generateContent({
+    const response = await ai.models.generateContent({
       model: MODEL,
-      contents: [
-        ...history,
-        {
-          role: 'user',
-          parts: [{ text: message }]
-        }
-      ],
+      contents,
       config: {
         systemInstruction:
-          'Ты NOVA AI — дружелюбный и полезный AI-помощник. ' +
-          'Отвечай на русском, если пользователь пишет по-русски. ' +
-          'Объясняй понятно и не выдумывай факты.'
+          'Ты NOVA AI — полезный, дружелюбный и грамотный искусственный интеллект. ' +
+          'Отвечай на русском языке, если пользователь пишет по-русски. ' +
+          'Отвечай понятно и по существу.'
       }
     });
 
-    const answer = response.text?.trim();
+    const answer =
+      response.text || 'Не удалось получить ответ. Попробуй ещё раз.';
 
-    if (!answer) {
-      return ctx.reply(
-        'Не удалось получить ответ. Попробуй ещё раз.'
-      );
+    await saveMessage(ctx.from.id, 'model', answer);
+
+    const chunks = answer.match(/[\s\S]{1,4000}/g) || [answer];
+
+    for (const chunk of chunks) {
+      await ctx.reply(chunk, mainMenu());
     }
-
-    await pool.query(
-      `INSERT INTO chat_messages (user_id, role, content)
-       VALUES ($1, 'user', $2)`,
-      [String(ctx.from.id), message]
-    );
-
-    await pool.query(
-      `INSERT INTO chat_messages (user_id, role, content)
-       VALUES ($1, 'model', $2)`,
-      [String(ctx.from.id), answer]
-    );
-
-    await sendLongMessage(ctx, answer);
-
   } catch (error) {
-    console.error('Gemini/Database error:', error);
+    console.error('Gemini error:', error);
 
-    try {
-      await ctx.reply(
-        '⚠️ Не удалось обработать сообщение. Попробуй позже.'
-      );
-    } catch (replyError) {
-      console.error('Telegram reply error:', replyError);
-    }
+    await ctx.reply(
+      '❌ Произошла ошибка при обращении к NOVA AI. Попробуй ещё раз позже.'
+    );
   }
 });
 
-// ERROR HANDLER
+// ==========================================
+// UNKNOWN CALLBACKS
+// ==========================================
 
-bot.catch((err) => {
-  console.error('Bot error:', err);
+bot.catch((error, ctx) => {
+  console.error('Telegram error:', error);
 });
 
-// HTTP SERVER
+// ==========================================
+// EXPRESS
+// ==========================================
 
 app.get('/', (req, res) => {
   res.send('NOVA AI is running!');
 });
 
-app.get('/health', async (req, res) => {
-  try {
-    await pool.query('SELECT 1');
-
-    res.json({
-      status: 'ok',
-      bot: 'NOVA AI',
-      ai: 'Gemini',
-      model: MODEL,
-      database: 'connected'
-    });
-  } catch (error) {
-    console.error('Health check error:', error);
-
-    res.status(500).json({
-      status: 'error',
-      database: 'disconnected'
-    });
-  }
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    bot: 'NOVA AI',
+    version: '3.0.0',
+    model: MODEL
+  });
 });
 
-// START APPLICATION
+// ==========================================
+// STARTUP
+// ==========================================
 
 let botStarted = false;
 let server;
@@ -690,6 +742,7 @@ async function start() {
   });
 
   botStarted = true;
+
   console.log(`NOVA AI запущен! Модель: ${MODEL}`);
 }
 
@@ -697,6 +750,10 @@ start().catch((error) => {
   console.error('Startup error:', error);
   process.exit(1);
 });
+
+// ==========================================
+// SHUTDOWN
+// ==========================================
 
 async function shutdown(signal) {
   console.log(`Получен сигнал ${signal}`);
@@ -710,6 +767,8 @@ async function shutdown(signal) {
   }
 
   await pool.end().catch(() => {});
+
+  process.exit(0);
 }
 
 process.once('SIGINT', () => shutdown('SIGINT'));
