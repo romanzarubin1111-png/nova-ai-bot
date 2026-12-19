@@ -442,7 +442,14 @@ async function start() {
   app.listen(PORT, () => {
     console.log(`HTTP server running on port ${PORT}`);
   });
+bot.command('myid', async (ctx) => {
+  await ctx.reply(`Твой Telegram ID: ${ctx.from.id}`);
+});
 
+try {
+  await bot.launch({
+    dropPendingUpdates: false
+  });
   try {
     await bot.launch({
       dropPendingUpdates: false
