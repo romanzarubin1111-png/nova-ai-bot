@@ -638,9 +638,10 @@ bot.hears('🤖 Начать общение', async (ctx) => {
   await ctx.reply('🤖 Напиши мне свой вопрос!');
 });
 
-// ==========================================
-// GEMINI CHAT
-// ==========================================
+
+ // ==========================================
+ // GEMINI CHAT
+ // ==========================================
 
 const activeUsers = new Set();
 
@@ -661,7 +662,9 @@ bot.on('text', async (ctx) => {
   if (menuButtons.includes(userText)) return;
 
   if (activeUsers.has(userId)) {
-    return ctx.reply('⏳ Подожди, я ещё обрабатываю твой предыдущий запрос.');
+    return ctx.reply(
+      '⏳ Подожди, я ещё обрабатываю твой предыдущий запрос.'
+    );
   }
 
   activeUsers.add(userId);
@@ -670,21 +673,35 @@ bot.on('text', async (ctx) => {
     console.log('🤖 Gemini request:', userId);
 
     await saveProfile(ctx.from);
-
     await ctx.sendChatAction('typing');
 
+    // Получаем предыдущую историю
     const history = await getHistory(userId, 12);
 
-    await saveMessage(userId, 'user', userText);
-
+    // Формируем правильный формат Gemini
     const contents = [
-      ...history,
+      ...history.map((message) => ({
+        role: message.role,
+        parts: [
+          {
+            text: message.content
+          }
+        ]
+      })),
       {
         role: 'user',
-        parts: [{ text: userText }]
+        parts: [
+          {
+            text: userText
+          }
+        ]
       }
     ];
 
+    // Сохраняем сообщение пользователя
+    await saveMessage(userId, 'user', userText);
+
+    // Отправляем запрос Gemini
     const response = await ai.models.generateContent({
       model: MODEL,
       contents,
@@ -702,10 +719,12 @@ bot.on('text', async (ctx) => {
       throw new Error('Gemini вернул пустой ответ.');
     }
 
+    // Сохраняем ответ ИИ
     await saveMessage(userId, 'model', answer);
 
     console.log('✅ Gemini response:', userId);
 
+    // Разбиваем длинные ответы
     const chunks = answer.match(/[\s\S]{1,4000}/g) || [answer];
 
     for (const chunk of chunks) {
@@ -730,17 +749,20 @@ bot.on('text', async (ctx) => {
       errorText.includes('permission') ||
       errorText.includes('unauthorized')
     ) {
-      errorMessage = '❌ Ошибка доступа к Gemini API. Проверь GEMINI_API_KEY.';
+      errorMessage =
+        '❌ Ошибка доступа к Gemini API. Проверь GEMINI_API_KEY.';
     } else if (
       errorText.includes('quota') ||
       errorText.includes('429')
     ) {
-      errorMessage = '⏳ Лимит запросов Gemini исчерпан. Попробуй позже.';
+      errorMessage =
+        '⏳ Лимит запросов Gemini исчерпан. Попробуй позже.';
     } else if (
       errorText.includes('model') ||
       errorText.includes('not found')
     ) {
-      errorMessage = '❌ Модель Gemini недоступна. Проверь GEMINI_MODEL в Render.';
+      errorMessage =
+        '❌ Модель Gemini недоступна. Проверь GEMINI_MODEL.';
     }
 
     try {
