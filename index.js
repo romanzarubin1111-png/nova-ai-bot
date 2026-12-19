@@ -1,6 +1,10 @@
 
 import 'dotenv/config';
+import express from 'express';
 import { Telegraf, Markup } from 'telegraf';
+
+const app = express();
+const PORT = process.env.PORT || 3000;
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
 
@@ -41,20 +45,18 @@ Username: @${ctx.from.username || 'не указан'}
 });
 
 bot.hears('📚 История', async (ctx) => {
-  await ctx.reply('📚 История пока пуста. В следующих версиях здесь появятся твои диалоги.');
+  await ctx.reply('📚 История пока пуста.');
 });
 
 bot.hears('ℹ️ О NOVA AI', async (ctx) => {
-  await ctx.reply(
-    '◼️ NOVA AI\n\nПерсональный AI-помощник.\n\nВерсия: 1.0.0\nРежим: Demo'
-  );
+  await ctx.reply('◼️ NOVA AI\n\nВерсия: 1.0.0\nРежим: Demo');
 });
 
 bot.hears('⚙️ Настройки', async (ctx) => {
-  await ctx.reply('⚙️ Настройки\n\nСкоро здесь появятся настройки NOVA AI.');
+  await ctx.reply('⚙️ Настройки скоро появятся.');
 });
 
-bot.hears(/^\/admin$/, async (ctx) => {
+bot.command('admin', async (ctx) => {
   const username = (ctx.from.username || '').toLowerCase();
 
   if (username !== ADMIN_USERNAME.toLowerCase()) {
@@ -62,20 +64,15 @@ bot.hears(/^\/admin$/, async (ctx) => {
   }
 
   await ctx.reply(
-    '◼️ NOVA AI — ADMIN PANEL\n\n' +
-    'Статус: Работает\n' +
-    'Режим: Demo\n' +
-    'Версия: 1.0.0'
+    '◼️ NOVA AI — ADMIN PANEL\n\nСтатус: Работает\nРежим: Demo'
   );
 });
 
 bot.on('text', async (ctx) => {
-  const text = ctx.message.text;
-
-  if (text.startsWith('/')) return;
+  if (ctx.message.text.startsWith('/')) return;
 
   await ctx.reply(
-    '◼️ NOVA AI\n\nПока я работаю в демонстрационном режиме. Подключение настоящего ИИ добавим позже.'
+    '◼️ NOVA AI\n\nПока я работаю в демонстрационном режиме. Настоящий ИИ подключим позже.'
   );
 });
 
@@ -83,9 +80,21 @@ bot.catch((err) => {
   console.error('Ошибка бота:', err);
 });
 
-bot.launch();
+app.get('/', (req, res) => {
+  res.send('NOVA AI is running!');
+});
 
-console.log('NOVA AI запущен!');
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', bot: 'NOVA AI' });
+});
+
+app.listen(PORT, () => {
+  console.log(`HTTP server running on port ${PORT}`);
+});
+
+bot.launch()
+  .then(() => console.log('NOVA AI запущен!'))
+  .catch((err) => console.error('Ошибка запуска бота:', err));
 
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
