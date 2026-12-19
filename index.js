@@ -420,6 +420,8 @@ app.get('/health', async (req, res) => {
 
 // START APPLICATION
 
+let botStarted = false;
+
 async function start() {
   await initDatabase();
 
@@ -427,9 +429,17 @@ async function start() {
     console.log(`HTTP server running on port ${PORT}`);
   });
 
-  await bot.launch();
+  try {
+    await bot.launch({
+      dropPendingUpdates: false
+    });
 
-  console.log('NOVA AI 2.1 запущен!');
+    botStarted = true;
+    console.log('NOVA AI успешно запущен!');
+  } catch (error) {
+    console.error('Ошибка запуска Telegram:', error);
+    process.exit(1);
+  }
 }
 
 start().catch((error) => {
@@ -437,5 +447,10 @@ start().catch((error) => {
   process.exit(1);
 });
 
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
+process.once('SIGINT', () => {
+  if (botStarted) bot.stop('SIGINT');
+});
+
+process.once('SIGTERM', () => {
+  if (botStarted) bot.stop('SIGTERM');
+});
