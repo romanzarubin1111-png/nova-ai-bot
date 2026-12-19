@@ -7,14 +7,15 @@ import { GoogleGenAI } from '@google/genai';
 import pg from 'pg';
 
 // ==========================================
-// NOVA AI 3.1
+// NOVA AI 3.2
 // ==========================================
 
 const { Pool } = pg;
 
 const PORT = Number(process.env.PORT || 10000);
 
-const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+// Модель закреплена в коде
+const MODEL = 'gemini-3.5-flash-lite';
 
 const OWNER_ID = String(process.env.OWNER_ID || '6549685637');
 const ADMIN_ID = String(process.env.ADMIN_ID || '');
@@ -42,11 +43,10 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   connectionTimeoutMillis: 10000,
   idleTimeoutMillis: 30000,
-  max: 10
-});
-
-pool.on('error', (error) => {
-  console.error('PostgreSQL pool error:', error);
+  max: 10,
+  ssl: process.env.DATABASE_URL.includes('localhost')
+    ? false
+    : { rejectUnauthorized: false }
 });
 
 const app = express();
@@ -55,6 +55,9 @@ app.use(express.json());
 
 let botStarted = false;
 let databaseReady = false;
+let server;
+
+const activeUsers = new Set();
 
 // ==========================================
 // DIAGNOSTICS
@@ -71,6 +74,10 @@ bot.use(async (ctx, next) => {
   );
 
   return next();
+});
+
+pool.on('error', (error) => {
+  console.error('❌ DATABASE POOL ERROR:', error);
 });
 
 // ==========================================
@@ -238,10 +245,10 @@ bot.start(async (ctx) => {
       mainMenu()
     );
 
-    console.log('✅ /start:', ctx.from.id);
+    console.log('✅ START:', ctx.from.id);
 
   } catch (error) {
-    console.error('/start error:', error);
+    console.error('/start ERROR:', error);
     await ctx.reply('❌ Ошибка запуска. Попробуй позже.');
   }
 });
@@ -276,7 +283,7 @@ bot.command('clear', async (ctx) => {
     await ctx.reply('🗑 История переписки очищена!');
 
   } catch (error) {
-    console.error('/clear error:', error);
+    console.error('/clear ERROR:', error);
     await ctx.reply('❌ Ошибка очистки истории.');
   }
 });
@@ -306,7 +313,7 @@ bot.command('history', async (ctx) => {
     await ctx.reply(result.slice(0, 4000));
 
   } catch (error) {
-    console.error('/history error:', error);
+    console.error('/history ERROR:', error);
     await ctx.reply('❌ Ошибка загрузки истории.');
   }
 });
@@ -368,7 +375,7 @@ bot.action('admin:status', async (ctx) => {
   try {
     await showStatus(ctx);
   } catch (error) {
-    console.error('Admin status:', error);
+    console.error('ADMIN STATUS:', error);
     await ctx.reply('❌ Ошибка получения статуса.');
   }
 });
@@ -388,7 +395,7 @@ bot.action('admin:info', async (ctx) => {
 
   await ctx.reply(
     `ℹ️ ИНФОРМАЦИЯ О NOVA AI\n\n` +
-    `Версия: 3.1.0\n` +
+    `Версия: 3.2.0\n` +
     `Разработчик: NOVA\n` +
     `AI: Google Gemini\n` +
     `База данных: PostgreSQL\n` +
@@ -447,7 +454,7 @@ bot.action('admin:chats', async (ctx) => {
     );
 
   } catch (error) {
-    console.error('Admin chats:', error);
+    console.error('ADMIN CHATS:', error);
     await ctx.reply('❌ Ошибка загрузки пользователей.');
   }
 });
@@ -484,7 +491,9 @@ bot.action(/^admin:user:(\d+)$/, async (ctx) => {
 
     const user = profile.rows[0];
 
-    let result = `💬 ПЕРЕПИСКА ПОЛЬЗОВАТЕЛЯ\n\n🆔 ID: ${userId}\n`;
+    let result =
+      `💬 ПЕРЕПИСКА ПОЛЬЗОВАТЕЛЯ\n\n` +
+      `🆔 ID: ${userId}\n`;
 
     if (user) {
       result += `📛 Username: ${user.username ? '@' + user.username : 'Не указан'}\n`;
@@ -508,7 +517,7 @@ bot.action(/^admin:user:(\d+)$/, async (ctx) => {
     await ctx.reply(result.slice(0, 4000));
 
   } catch (error) {
-    console.error('Open user chat:', error);
+    console.error('OPEN USER CHAT:', error);
     await ctx.reply('❌ Не удалось открыть переписку.');
   }
 });
@@ -529,7 +538,7 @@ bot.action('admin:refresh', async (ctx) => {
   try {
     await showStatus(ctx);
   } catch (error) {
-    console.error('Refresh:', error);
+    console.error('REFRESH:', error);
   }
 });
 
@@ -545,7 +554,7 @@ bot.action('admin:close', async (ctx) => {
   try {
     await ctx.deleteMessage();
   } catch (error) {
-    console.error('Close panel:', error);
+    console.error('CLOSE PANEL:', error);
   }
 });
 
@@ -565,7 +574,7 @@ bot.hears('👤 Мой профиль', async (ctx) => {
     );
 
   } catch (error) {
-    console.error('Profile:', error);
+    console.error('PROFILE:', error);
     await ctx.reply('❌ Ошибка загрузки профиля.');
   }
 });
@@ -595,7 +604,7 @@ bot.hears('📚 История', async (ctx) => {
     await ctx.reply(result.slice(0, 4000));
 
   } catch (error) {
-    console.error('History button:', error);
+    console.error('HISTORY BUTTON:', error);
     await ctx.reply('❌ Ошибка загрузки истории.');
   }
 });
@@ -638,12 +647,9 @@ bot.hears('🤖 Начать общение', async (ctx) => {
   await ctx.reply('🤖 Напиши мне свой вопрос!');
 });
 
-
- // ==========================================
- // GEMINI CHAT
- // ==========================================
-
-const activeUsers = new Set();
+// ==========================================
+// GEMINI CHAT
+// ==========================================
 
 bot.on('text', async (ctx) => {
   const userText = ctx.message.text;
@@ -670,41 +676,36 @@ bot.on('text', async (ctx) => {
   activeUsers.add(userId);
 
   try {
-    console.log('🤖 Gemini request:', userId);
+    console.log('🤖 GEMINI REQUEST:', userId);
+    console.log('🤖 GEMINI MODEL:', MODEL);
 
     await saveProfile(ctx.from);
     await ctx.sendChatAction('typing');
 
-    // Получаем предыдущую историю
+    // Получаем только предыдущую историю
     const history = await getHistory(userId, 12);
 
-    // Формируем правильный формат Gemini
-    const contents = [
-      ...history.map((message) => ({
+    // Формируем строго Content[] для Gemini
+    const contents = history
+      .filter(message =>
+        ['user', 'model'].includes(message.role) &&
+        typeof message.content === 'string'
+      )
+      .map(message => ({
         role: message.role,
-        parts: [
-          {
-            text: message.content
-          }
-        ]
-      })),
-      {
-        role: 'user',
-        parts: [
-          {
-            text: userText
-          }
-        ]
-      }
-    ];
+        parts: [{ text: message.content }]
+      }));
 
-    // Сохраняем сообщение пользователя
-    await saveMessage(userId, 'user', userText);
+    // Добавляем новое сообщение пользователя
+    contents.push({
+      role: 'user',
+      parts: [{ text: userText }]
+    });
 
-    // Отправляем запрос Gemini
+    // Запрос Gemini
     const response = await ai.models.generateContent({
       model: MODEL,
-      contents,
+      contents: contents,
       config: {
         systemInstruction:
           'Ты NOVA AI — полезный, дружелюбный и грамотный искусственный интеллект. ' +
@@ -719,56 +720,72 @@ bot.on('text', async (ctx) => {
       throw new Error('Gemini вернул пустой ответ.');
     }
 
-    // Сохраняем ответ ИИ
+    // Сохраняем переписку только после успешного ответа
+    await saveMessage(userId, 'user', userText);
     await saveMessage(userId, 'model', answer);
 
-    console.log('✅ Gemini response:', userId);
+    console.log('✅ GEMINI RESPONSE:', userId);
 
-    // Разбиваем длинные ответы
+    // Отправляем ответ частями
     const chunks = answer.match(/[\s\S]{1,4000}/g) || [answer];
 
-    for (const chunk of chunks) {
-      await ctx.reply(chunk, mainMenu());
+    for (let i = 0; i < chunks.length; i++) {
+      if (i === chunks.length - 1) {
+        await ctx.reply(chunks[i], mainMenu());
+      } else {
+        await ctx.reply(chunks[i]);
+      }
     }
 
   } catch (error) {
-    console.error('❌ GEMINI ERROR:', {
-      message: error.message,
-      status: error.status,
-      code: error.code,
-      details: error
-    });
-
-    let errorMessage =
-      '❌ NOVA AI временно не может ответить. Попробуй немного позже.';
+    console.error('❌ GEMINI API ERROR');
+    console.error('Message:', error.message);
+    console.error('Status:', error.status);
+    console.error('Code:', error.code);
+    console.error('Full error:', error);
 
     const errorText = String(error.message || '').toLowerCase();
+
+    let errorMessage =
+      '❌ NOVA AI временно не может ответить. Попробуй позже.';
 
     if (
       errorText.includes('api key') ||
       errorText.includes('permission') ||
-      errorText.includes('unauthorized')
+      errorText.includes('unauthorized') ||
+      errorText.includes('api_key_invalid')
     ) {
       errorMessage =
         '❌ Ошибка доступа к Gemini API. Проверь GEMINI_API_KEY.';
+
     } else if (
       errorText.includes('quota') ||
-      errorText.includes('429')
+      errorText.includes('429') ||
+      error.status === 429
     ) {
       errorMessage =
         '⏳ Лимит запросов Gemini исчерпан. Попробуй позже.';
+
     } else if (
-      errorText.includes('model') ||
-      errorText.includes('not found')
+      errorText.includes('not found') ||
+      errorText.includes('not supported') ||
+      errorText.includes('model')
     ) {
       errorMessage =
-        '❌ Модель Gemini недоступна. Проверь GEMINI_MODEL.';
+        '❌ Gemini не принял запрос. Проверь название модели и доступ API.';
+
+    } else if (
+      error.status === 503 ||
+      errorText.includes('unavailable')
+    ) {
+      errorMessage =
+        '⏳ Сервер Gemini временно недоступен. Попробуй позже.';
     }
 
     try {
       await ctx.reply(errorMessage);
     } catch (replyError) {
-      console.error('Telegram reply error:', replyError);
+      console.error('TELEGRAM REPLY ERROR:', replyError);
     }
 
   } finally {
@@ -793,14 +810,14 @@ bot.catch((error, ctx) => {
 // ==========================================
 
 app.get('/', (req, res) => {
-  res.send('NOVA AI 3.1 is running!');
+  res.send('NOVA AI 3.2 is running!');
 });
 
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     bot: 'NOVA AI',
-    version: '3.1.0',
+    version: '3.2.0',
     model: MODEL,
     telegram: botStarted ? 'connected' : 'starting',
     database: databaseReady ? 'connected' : 'starting'
@@ -811,19 +828,19 @@ app.get('/health', (req, res) => {
 // STARTUP
 // ==========================================
 
-let server;
-
 async function start() {
-  console.log('🚀 Starting NOVA AI 3.1...');
+  console.log('🚀 STARTING NOVA AI 3.2...');
+  console.log('🤖 MODEL:', MODEL);
+  console.log('👑 OWNER:', OWNER_ID);
 
   server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🌐 HTTP server running on port ${PORT}`);
+    console.log(`🌐 HTTP SERVER: ${PORT}`);
   });
 
   try {
     await initDatabase();
 
-    console.log('🤖 Connecting to Telegram...');
+    console.log('📡 CONNECTING TO TELEGRAM...');
 
     await bot.launch({
       dropPendingUpdates: false
@@ -832,9 +849,9 @@ async function start() {
     botStarted = true;
 
     console.log('================================');
-    console.log('✅ NOVA AI 3.1 SUCCESSFULLY STARTED');
-    console.log('🤖 Model:', MODEL);
-    console.log('👑 Owner:', OWNER_ID);
+    console.log('✅ NOVA AI 3.2 SUCCESSFULLY STARTED');
+    console.log('🤖 MODEL:', MODEL);
+    console.log('👑 OWNER:', OWNER_ID);
     console.log('================================');
 
   } catch (error) {
@@ -853,7 +870,7 @@ async function start() {
 // ==========================================
 
 async function shutdown(signal) {
-  console.log(`🛑 Received ${signal}`);
+  console.log(`🛑 RECEIVED ${signal}`);
 
   if (botStarted) {
     bot.stop(signal);
