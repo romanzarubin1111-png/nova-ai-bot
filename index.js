@@ -1,4 +1,3 @@
-
 import 'dotenv/config';
 import express from 'express';
 import { Telegraf, Markup } from 'telegraf';
@@ -28,7 +27,9 @@ const gemini = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY
 });
 
-const MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+// FAST MODEL
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+
 const ADMIN_USERNAME = 'n0va_edits_zx';
 
 const pool = new Pool({
@@ -46,7 +47,7 @@ function isAdmin(ctx) {
     ADMIN_USERNAME.toLowerCase();
 }
 
-// DATABASE INITIALIZATION
+// DATABASE
 
 async function initDatabase() {
   await pool.query(`
@@ -90,8 +91,10 @@ function adminPanel() {
 Добро пожаловать!
 
 Система: Активна
-Версия: 2.1.0
+Версия: 2.2.0
 Режим: Gemini AI + PostgreSQL
+
+Модель: ${MODEL}
 
 Выбери действие ниже.`;
 }
@@ -198,7 +201,7 @@ bot.hears('ℹ️ О NOVA AI', async (ctx) => {
   await ctx.reply(
     `◼️ NOVA AI
 
-Версия: 2.1.0
+Версия: 2.2.0
 Модель: ${MODEL}
 Режим: Gemini AI
 База данных: PostgreSQL`
@@ -244,7 +247,7 @@ Telegram Bot: Работает
 Gemini: Подключён
 PostgreSQL: Подключён
 Модель: ${MODEL}
-Версия: 2.1.0`,
+Версия: 2.2.0`,
       adminMenu
     );
   } catch (error) {
@@ -318,12 +321,14 @@ bot.on('text', async (ctx) => {
   if (!message) return;
 
   if (message.length > 2000) {
-    return ctx.reply('Сообщение слишком длинное. Максимум — 2000 символов.');
+    return ctx.reply(
+      'Сообщение слишком длинное. Максимум — 2000 символов.'
+    );
   }
 
-  await ctx.sendChatAction('typing');
-
   try {
+    await ctx.sendChatAction('typing');
+
     const result = await pool.query(
       `SELECT role, content
        FROM chat_messages
@@ -358,7 +363,9 @@ bot.on('text', async (ctx) => {
     const answer = response.text?.trim();
 
     if (!answer) {
-      return ctx.reply('Не удалось получить ответ. Попробуй ещё раз.');
+      return ctx.reply(
+        'Не удалось получить ответ. Попробуй ещё раз.'
+      );
     }
 
     // SAVE USER MESSAGE
@@ -382,9 +389,13 @@ bot.on('text', async (ctx) => {
   } catch (error) {
     console.error('Gemini/Database error:', error);
 
-    await ctx.reply(
-      '⚠️ Не удалось обработать сообщение. Попробуй позже.'
-    );
+    try {
+      await ctx.reply(
+        '⚠️ Не удалось обработать сообщение. Попробуй позже.'
+      );
+    } catch (replyError) {
+      console.error('Telegram reply error:', replyError);
+    }
   }
 });
 
@@ -408,9 +419,12 @@ app.get('/health', async (req, res) => {
       status: 'ok',
       bot: 'NOVA AI',
       ai: 'Gemini',
+      model: MODEL,
       database: 'connected'
     });
-  } catch {
+  } catch (error) {
+    console.error('Health check error:', error);
+
     res.status(500).json({
       status: 'error',
       database: 'disconnected'
@@ -435,7 +449,7 @@ async function start() {
     });
 
     botStarted = true;
-    console.log('NOVA AI успешно запущен!');
+    console.log(`NOVA AI запущен! Модель: ${MODEL}`);
   } catch (error) {
     console.error('Ошибка запуска Telegram:', error);
     process.exit(1);
